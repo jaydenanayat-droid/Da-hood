@@ -74,7 +74,6 @@ local connections   = {}
 local espObjects    = {}
 local velTrack      = {}  -- [player] = {pos, time, vel}
 local hookInstalled = false
-local originalNamecall = nil
 
 ---------------------------------------------------------------------------
 -- FOV CIRCLE
@@ -375,8 +374,14 @@ local function predictPosition(player, bonePos)
 end
 
 ---------------------------------------------------------------------------
--- SILENT AIM — NAMECALL HOOK
+-- SILENT AIM — MOUSE __INDEX HOOK
+-- Instead of hooking __namecall (detected by Da Hood anti-cheat),
+-- we hook __index on the Player's Mouse object.
+-- Da Hood reads mouse.Hit and mouse.UnitRay to aim — we redirect those
+-- to point at the nearest enemy head. No namecall hook needed.
 ---------------------------------------------------------------------------
+local mouseHookOld = nil
+
 local function installSilentAimHook()
     if hookInstalled then return end
     if not hookmetamethod then
@@ -384,54 +389,66 @@ local function installSilentAimHook()
         return
     end
 
-    local ok, old = pcall(function()
-        return hookmetamethod(game, "__namecall", function(self, ...)
-            local method = getnamecallmethod()
-            local args = {...}
+    local mouse = LocalPlayer:GetMouse()
 
-            if self == Workspace and Config.SilentAimEnabled then
-                if method == "Raycast" or method == "raycast" then
-                    local target = getSilentAimTarget()
-                    local part = getSilentAimPart(target)
-                    if part then
-                        local origin = args[1]
-                        if typeof(origin) == "Vector3" then
-                            local newDir = (part.Position - origin).Unit * 1000
-                            return old(self, origin, newDir, unpack(args, 3))
-                        end
+    -- hookmetamethod returns the original __index; we capture it in an
+    -- upvalue the closure can see before it's ever called.
+    local origIndex = nil
+
+    local ok, old = pcall(function()
+        return hookmetamethod(mouse, "__index", newcclosure(function(self, key)
+            if not Config.SilentAimEnabled then
+                return origIndex(self, key)
+            end
+
+            if key == "Hit" or key == "hit" then
+                local target = getSilentAimTarget()
+                local part = getSilentAimPart(target)
+                if part then
+                    return CFrame.new(part.Position)
+                end
+            elseif key == "UnitRay" then
+                local target = getSilentAimTarget()
+                local part = getSilentAimPart(target)
+                if part then
+                    local cam = Workspace.CurrentCamera
+                    if cam then
+                        local origin = cam.CFrame.Position
+                        return Ray.new(origin, (part.Position - origin).Unit)
                     end
-                elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList"
-                    or method == "FindPartOnRayWithWhitelist" then
-                    local target = getSilentAimTarget()
-                    local part = getSilentAimPart(target)
-                    if part then
-                        local ray = args[1]
-                        if typeof(ray) == "Ray" then
-                            local newRay = Ray.new(ray.Origin, (part.Position - ray.Origin).Unit * 1000)
-                            args[1] = newRay
-                            return old(self, unpack(args))
-                        end
+                end
+            elseif key == "X" or key == "Y" then
+                local target = getSilentAimTarget()
+                local part = getSilentAimPart(target)
+                if part then
+                    local cam = Workspace.CurrentCamera
+                    if cam then
+                        local sp = cam:WorldToViewportPoint(part.Position)
+                        if key == "X" or key == "x" then return sp.X end
+                        if key == "Y" or key == "y" then return sp.Y end
                     end
                 end
             end
 
-            return old(self, ...)
-        end)
+            return origIndex(self, key)
+        end))
     end)
 
     if ok then
-        originalNamecall = old
+        origIndex = old   -- now the closure can see the real original
+        mouseHookOld = old
         hookInstalled = true
     end
 end
 
 local function removeSilentAimHook()
-    if not hookInstalled or not originalNamecall then return end
+    if not hookInstalled or not mouseHookOld then return end
+    local mouse = LocalPlayer:GetMouse()
     pcall(function()
-        hookmetamethod(game, "__namecall", originalNamecall)
+        hookmetamethod(mouse, "__index", mouseHookOld)
     end)
     hookInstalled = false
-    originalNamecall = nil
+    mouseHookOld = nil
 end
 
 ---------------------------------------------------------------------------
