@@ -419,7 +419,7 @@ local titleLbl = Instance.new("TextLabel", header)
 titleLbl.Size = UDim2.new(1, -40, 1, 0)
 titleLbl.Position = UDim2.new(0, 12, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "Rivals"
+titleLbl.Text = "Da Hood"
 titleLbl.TextColor3 = Color3.new(1, 1, 1)
 titleLbl.TextSize = 15
 titleLbl.Font = Enum.Font.GothamBold
@@ -698,7 +698,7 @@ addToggle("Enabled", Config.AimbotEnabled, function(v)
     if fovCircle then fovCircle.Visible = Config.ShowFovCircle and v end
 end)
 
-addDropdown("Target Bone", {"Head", "UpperTorso", "HumanoidRootPart"}, Config.TargetBone, function(v)
+addDropdown("Target Bone", {"Head", "Torso", "HumanoidRootPart"}, Config.TargetBone, function(v)
     Config.TargetBone = v
 end)
 
@@ -711,6 +711,44 @@ addToggle("FOV Circle", Config.ShowFovCircle, function(v)
     Config.ShowFovCircle = v
     if fovCircle then fovCircle.Visible = v and Config.AimbotEnabled end
 end)
+
+-- keybind changer
+do
+    local kbRow = Instance.new("Frame")
+    kbRow.Size = UDim2.new(1, 0, 0, 32)
+    kbRow.BackgroundTransparency = 1
+    kbRow.LayoutOrder = nextOrder()
+    kbRow.Parent = mainFrame
+
+    local kbLabel = Instance.new("TextLabel", kbRow)
+    kbLabel.Size = UDim2.new(1, -80, 1, 0)
+    kbLabel.Position = UDim2.new(0, 16, 0, 0)
+    kbLabel.BackgroundTransparency = 1
+    kbLabel.Text = "Aimlock Key: Q"
+    kbLabel.TextColor3 = Colors.text
+    kbLabel.TextSize = 13
+    kbLabel.Font = Enum.Font.Gotham
+    kbLabel.TextXAlignment = Enum.TextXAlignment.Left
+    getgenv().__DAHOOD_KEYBIND_LABEL = kbLabel
+
+    local kbBtn = Instance.new("TextButton", kbRow)
+    kbBtn.Size = UDim2.new(0, 54, 0, 22)
+    kbBtn.Position = UDim2.new(1, -68, 0.5, -11)
+    kbBtn.BackgroundColor3 = Colors.header
+    kbBtn.BorderSizePixel = 0
+    kbBtn.Text = "Q"
+    kbBtn.TextColor3 = Color3.new(1, 1, 1)
+    kbBtn.TextSize = 11
+    kbBtn.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", kbBtn).CornerRadius = UDim.new(0, 4)
+    getgenv().__DAHOOD_KEYBIND_BTN = kbBtn
+
+    kbBtn.MouseButton1Click:Connect(function()
+        waitingForKeybind = true
+        kbBtn.Text = "..."
+        kbLabel.Text = "Press any key..."
+    end)
+end
 
 addSpacer(4)
 addSection("ESP")
@@ -744,7 +782,7 @@ local sl = Instance.new("TextLabel", sf)
 sl.Size = UDim2.new(1, -16, 1, 0)
 sl.Position = UDim2.new(0, 12, 0, 0)
 sl.BackgroundTransparency = 1
-sl.Text = "RMB to aim · F1 to toggle GUI"
+sl.Text = "Q to toggle aimlock · F1 to toggle GUI"
 sl.TextColor3 = Colors.textDim
 sl.TextSize = 10
 sl.Font = Enum.Font.Gotham
@@ -754,21 +792,62 @@ addSpacer(4)
 ---------------------------------------------------------------------------
 -- INPUT
 ---------------------------------------------------------------------------
-table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.UserInputType == Config.ActivationKey then
-        holding = true
+local waitingForKeybind = false
+
+local function checkActivationInput(input)
+    local key = Config.ActivationKey
+    if typeof(key) == "EnumItem" then
+        if key.EnumType == Enum.KeyCode then
+            return input.KeyCode == key
+        elseif key.EnumType == Enum.UserInputType then
+            return input.UserInputType == key
+        end
     end
-    if input.KeyCode == Config.ToggleKey then
+    return false
+end
+
+local function getKeyName(key)
+    if typeof(key) == "EnumItem" then
+        if key.EnumType == Enum.KeyCode then
+            return key.Name
+        elseif key == Enum.UserInputType.MouseButton1 then
+            return "LMB"
+        elseif key == Enum.UserInputType.MouseButton2 then
+            return "RMB"
+        end
+    end
+    return "?"
+end
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp)
+    -- keybind capture mode
+    if waitingForKeybind then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            Config.ActivationKey = input.KeyCode
+        elseif input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.MouseButton2 then
+            Config.ActivationKey = input.UserInputType
+        else
+            return
+        end
+        waitingForKeybind = false
+        if getgenv().__DAHOOD_KEYBIND_LABEL then
+            getgenv().__DAHOOD_KEYBIND_LABEL.Text = "Aimlock Key: " .. getKeyName(Config.ActivationKey)
+        end
+        if getgenv().__DAHOOD_KEYBIND_BTN then
+            getgenv().__DAHOOD_KEYBIND_BTN.Text = getKeyName(Config.ActivationKey)
+        end
+        return
+    end
+
+    -- aimlock toggle (press once = on, press again = off) — ignore gpe
+    if checkActivationInput(input) then
+        holding = not holding
+        if not holding then currentTgt = nil end
+    end
+    if not gp and input.KeyCode == Config.ToggleKey then
         guiOpen = not guiOpen
         mainFrame.Visible = guiOpen
-    end
-end))
-
-table.insert(connections, UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Config.ActivationKey then
-        holding = false
-        currentTgt = nil
     end
 end))
 
@@ -834,9 +913,11 @@ RunService:BindToRenderStep(BINDNAME, Enum.RenderPriority.Camera.Value + 1, func
     dx = dx * alpha
     dy = dy * alpha
 
-    -- Only move if offset is meaningful (> 1 pixel)
-    if math.abs(dx) > 1 or math.abs(dy) > 1 then
-        mousemoverel(math.floor(dx), math.floor(dy))
+    -- Round properly: ceil for positive, floor for negative so every pixel of correction goes through
+    local mx = (dx >= 0) and math.ceil(dx) or math.floor(dx)
+    local my = (dy >= 0) and math.ceil(dy) or math.floor(dy)
+    if mx ~= 0 or my ~= 0 then
+        mousemoverel(mx, my)
     end
 end)
 
