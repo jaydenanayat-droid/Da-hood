@@ -83,6 +83,20 @@ do
     if ok then fovCircle = circle end
 end
 
+-- Status indicator (shows when Q is pressed)
+do
+    local ok, txt = pcall(function()
+        local t = Drawing.new("Text")
+        t.Size = 20
+        t.Center = true
+        t.Outline = true
+        t.Font = 2
+        t.Visible = false
+        return t
+    end)
+    if ok then getgenv().__DAHOOD_STATUS = txt end
+end
+
 ---------------------------------------------------------------------------
 -- DRAWING HELPERS
 ---------------------------------------------------------------------------
@@ -844,6 +858,17 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp
     if checkActivationInput(input) then
         holding = not holding
         if not holding then currentTgt = nil end
+        -- visual feedback
+        if getgenv().__DAHOOD_STATUS then
+            getgenv().__DAHOOD_STATUS.Text = holding and "AIMLOCK: ON" or "AIMLOCK: OFF"
+            getgenv().__DAHOOD_STATUS.Color = holding and Color3.fromRGB(50, 255, 50) or Color3.fromRGB(255, 60, 60)
+            getgenv().__DAHOOD_STATUS.Visible = true
+            task.delay(1.5, function()
+                if getgenv().__DAHOOD_STATUS then
+                    getgenv().__DAHOOD_STATUS.Visible = false
+                end
+            end)
+        end
     end
     if not gp and input.KeyCode == Config.ToggleKey then
         guiOpen = not guiOpen
@@ -868,6 +893,11 @@ RunService:BindToRenderStep(BINDNAME, Enum.RenderPriority.Camera.Value + 1, func
         fovCircle.Position = c
         fovCircle.Radius   = fovRadiusPx()
         fovCircle.Visible  = Config.ShowFovCircle and Config.AimbotEnabled
+    end
+
+    -- Status text position
+    if getgenv().__DAHOOD_STATUS and getgenv().__DAHOOD_STATUS.Visible then
+        getgenv().__DAHOOD_STATUS.Position = Vector2.new(c.X, c.Y + fovRadiusPx() + 20)
     end
 
     -- ESP
@@ -937,6 +967,11 @@ local function cleanup()
     if fovCircle then
         pcall(function() fovCircle:Remove() end)
         fovCircle = nil
+    end
+
+    if getgenv().__DAHOOD_STATUS then
+        pcall(function() getgenv().__DAHOOD_STATUS:Remove() end)
+        getgenv().__DAHOOD_STATUS = nil
     end
 
     if gui then
