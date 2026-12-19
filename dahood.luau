@@ -1,10 +1,9 @@
--- DA HOOD | Aimlock + Silent Aim + ESP
+-- DA HOOD | Aimlock + ESP
 -- PlaceId: 2788229376
 -- R6 characters, Tool-based weapons
 -- Game data: standard R6 (Head, Torso, Left/Right Arm/Leg, HumanoidRootPart)
 --            Tools for weapons, KO/knockdown system
--- NOTE: silent aim hooks — requires executor support for hookfunction or hookmetamethod
---       if your executor doesn't support them, silent aim won't work but aimlock + ESP still will
+-- silent aim REMOVED — Da Hood detects hookmetamethod(__namecall) instantly and kicks
 
 ----------------------------------------------------------------
 -- cleanup on re-execute
@@ -49,10 +48,6 @@ getgenv().__DAHOOD_CLEANUP = function()
     if getgenv().__DAHOOD_GUI then
         pcall(function() getgenv().__DAHOOD_GUI:Destroy() end)
     end
-    -- unhook silent aim
-    if getgenv().__DAHOOD_ORIG_NAMECALL then
-        -- can't cleanly unhook namecall in most executors, it persists until re-inject
-    end
     connections = {}
     drawings = {}
 end
@@ -66,7 +61,6 @@ local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local lp = Players.LocalPlayer
 local cam = Workspace.CurrentCamera
-local mouse = lp:GetMouse()
 
 ----------------------------------------------------------------
 -- config
@@ -91,11 +85,6 @@ local Config = {
     ShowFOV        = true,
     WallCheck      = false, -- OFF = lock through walls
     Prediction     = true, -- lead targets based on velocity
-
-    -- Silent Aim
-    SilentAimEnabled = false, -- redirects bullet ray to nearest target server-side
-    SilentAimFOV   = 400,
-    SilentAimBone  = "Head",
 
     -- Colors
     ColorEnemy     = Color3.fromRGB(255, 60, 60),    -- red
@@ -285,114 +274,12 @@ fovCircle.Filled = false
 fovCircle.NumSides = 60
 fovCircle.Visible = false
 
-local silentFovCircle = Drawing.new("Circle")
-silentFovCircle.Thickness = 1
-silentFovCircle.Color = Color3.fromRGB(255, 180, 50)
-silentFovCircle.Transparency = 0.3
-silentFovCircle.Filled = false
-silentFovCircle.NumSides = 60
-silentFovCircle.Visible = false
-
 ----------------------------------------------------------------
 -- aimbot state
 ----------------------------------------------------------------
 local aimTarget = nil
 local aiming = false
 local lastBonePos = {}
-
--- silent aim target (closest to crosshair)
-getgenv().__DAHOOD_SILENT_TARGET = nil
-
-----------------------------------------------------------------
--- get closest player to crosshair for silent aim
-----------------------------------------------------------------
-local function getSilentAimTarget()
-    if not Config.SilentAimEnabled then return nil end
-
-    local center = screenCenter()
-    local bestPlayer = nil
-    local bestDist = Config.SilentAimFOV
-    local myChar = lp.Character
-    local myPos = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    myPos = myPos and myPos.Position
-    if not myPos then return nil end
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player == lp then continue end
-        local character = player.Character
-        if not isAlive(character) then continue end
-        if isKnocked(character) then continue end
-
-        local bone = getTargetBone(character, Config.SilentAimBone)
-        if not bone then continue end
-
-        local sp, onScreen = worldToScreen(bone.Position)
-        if not onScreen then continue end
-
-        local screenDist = (sp - center).Magnitude
-        if screenDist > Config.SilentAimFOV then continue end
-
-        if Config.WallCheck and not isVisible(cam.CFrame.Position, bone.Position) then
-            continue
-        end
-
-        if screenDist < bestDist then
-            bestDist = screenDist
-            bestPlayer = player
-        end
-    end
-
-    return bestPlayer
-end
-
-----------------------------------------------------------------
--- silent aim hook
--- hooks the remote fire to redirect hit position to target
-----------------------------------------------------------------
-local function setupSilentAim()
-    -- try hookmetamethod first (most executors), then hookfunction
-    if not hookmetamethod and not hookfunction then
-        warn("[Da Hood] Silent aim unavailable — executor doesn't support hookmetamethod or hookfunction")
-        return
-    end
-
-    if hookmetamethod then
-        local oldNamecall
-        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-            local method = getnamecallmethod()
-
-            if Config.SilentAimEnabled and method == "FireServer" then
-                local args = {...}
-                local remoteName = self.Name
-
-                -- Da Hood weapon remotes typically pass a hit position or CFrame
-                -- Common remote names: "ShootEvent", weapon fire events
-                -- We redirect the mouse hit position to the target's bone
-                local silentTarget = getgenv().__DAHOOD_SILENT_TARGET
-                if silentTarget and silentTarget.Character then
-                    local bone = getTargetBone(silentTarget.Character, Config.SilentAimBone)
-                    if bone then
-                        -- look for Vector3 or CFrame args that could be the aim position
-                        for i, arg in ipairs(args) do
-                            if typeof(arg) == "Vector3" then
-                                args[i] = bone.Position
-                            elseif typeof(arg) == "CFrame" then
-                                args[i] = CFrame.new(bone.Position)
-                            end
-                        end
-                        return oldNamecall(self, unpack(args))
-                    end
-                end
-            end
-
-            return oldNamecall(self, ...)
-        end)
-        getgenv().__DAHOOD_ORIG_NAMECALL = oldNamecall
-    end
-end
-
--- try to set up silent aim (won't error if executor doesn't support it)
-pcall(setupSilentAim)
 
 ----------------------------------------------------------------
 -- render loop
@@ -410,12 +297,6 @@ local function renderStep()
     fovCircle.Radius = Config.AimlockFOV
     fovCircle.Visible = Config.ShowFOV and Config.AimlockEnabled
 
-    silentFovCircle.Position = center
-    silentFovCircle.Radius = Config.SilentAimFOV
-    silentFovCircle.Visible = Config.ShowFOV and Config.SilentAimEnabled
-
-    -- update silent aim target
-    getgenv().__DAHOOD_SILENT_TARGET = getSilentAimTarget()
 
     ----------------------------------------------------------------
     -- player ESP
@@ -1007,15 +888,11 @@ addToggle("Wall Check", Config.WallCheck, function(v) Config.WallCheck = v end)
 addToggle("Prediction", Config.Prediction, function(v) Config.Prediction = v end)
 addSlider("FOV Radius", 50, 600, Config.AimlockFOV, function(v) Config.AimlockFOV = v end)
 
-addSection("SILENT AIM")
-addToggle("Silent Aim", Config.SilentAimEnabled, function(v) Config.SilentAimEnabled = v end)
-addSlider("Silent FOV", 50, 800, Config.SilentAimFOV, function(v) Config.SilentAimFOV = v end)
-
 addSection("INFO")
 local infoLabel = Instance.new("TextLabel")
 infoLabel.Size = UDim2.new(1, 0, 0, 60)
 infoLabel.BackgroundTransparency = 1
-infoLabel.Text = "Red = Alive  |  Gray = KO'd\nAimlock: Q to lock (rebindable)\nSilent Aim: hooks weapon fire\n(needs hookmetamethod support)"
+infoLabel.Text = "Red = Alive  |  Gray = KO'd\nAimlock: Q to lock (rebindable)\nPrediction leads moving targets"
 infoLabel.TextColor3 = Color3.fromRGB(140, 140, 140)
 infoLabel.TextSize = 10
 infoLabel.Font = Enum.Font.Gotham
@@ -1023,9 +900,4 @@ infoLabel.TextWrapped = true
 infoLabel.LayoutOrder = 999
 infoLabel.Parent = scrollFrame
 
--- check if silent aim hooked successfully
-if getgenv().__DAHOOD_ORIG_NAMECALL then
-    print("[Da Hood] Loaded~ ESP + Aimlock + Silent Aim all active! F1 to toggle GUI :3")
-else
-    print("[Da Hood] Loaded~ ESP + Aimlock active! Silent Aim unavailable (no hookmetamethod). F1 to toggle GUI :3")
-end
+print("[Da Hood] Loaded~ ESP + Aimlock active! Q to lock, F1 to toggle GUI :3")
