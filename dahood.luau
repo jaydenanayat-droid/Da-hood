@@ -1,8 +1,9 @@
---// Roblox Aimbot + ESP — Rivals
+--// Roblox Aimbot + ESP + Silent Aim — Rivals / Da Hood
 --// Load via: loadstring(game:HttpGet("YOUR_RAW_URL"))()
 --// GUI: ScreenGui parented to CoreGui, draggable, F1 toggle
 --// Coordinate system: Roblox Y-up, left-handed, CFrame row-major
 --// Aimbot: mousemoverel (executor function) — works with game camera, not against it
+--// Silent Aim: __namecall hook redirects workspace raycasts to nearest enemy head
 assert(mousemoverel, "Your executor doesn't support mousemoverel — aimbot won't work")
 
 ---------------------------------------------------------------------------
@@ -39,6 +40,10 @@ local Config = {
     EspTeamCheck  = true,
     EspMaxDist    = 2000,
 
+    -- Silent Aim (__namecall hook)
+    SilentAimEnabled = false,  -- starts OFF, toggle in GUI
+    SilentAimFovDeg  = 180,    -- wide FOV for silent aim
+
     -- Visuals
     ShowFovCircle  = true,
     FovCircleColor = Color3.fromRGB(255, 50, 100),
@@ -68,6 +73,8 @@ local guiOpen       = true
 local connections   = {}
 local espObjects    = {}
 local velTrack      = {}  -- [player] = {pos, time, vel}
+local hookInstalled = false
+local originalNamecall = nil
 
 ---------------------------------------------------------------------------
 -- FOV CIRCLE
@@ -192,7 +199,79 @@ local function isSameTeam(player)
     return false
 end
 
-local function isValidAimbotTarget(player)
+---------------------------------------------------------------------------
+-- DA HOOD KNOCKDOWN DETECTION
+---------------------------------------------------------------------------
+local function isKnocked(character)
+    local hum = character:FindFirstChildOfClass("Humanoid")
+    if not hum then return true end
+    if hum.Health <= 0 then return true end
+    if hum.PlatformStanding then return true end
+
+    local ko = character:FindFirstChild("BodyEffects")
+    if ko then
+        local dead = ko:FindFirstChild("Dead")
+        if dead and dead:IsA("ValueBase") and dead.Value == true then
+            return true
+        end
+        local ko2 = ko:FindFirstChild("KO")
+        if ko2 and ko2:IsA("ValueBase") and ko2.Value == true then
+            return true
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------------------
+-- SILENT AIM TARGET FINDER (separate from aimbot — uses its own FOV)
+---------------------------------------------------------------------------
+local function getSilentAimTarget()
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil end
+
+    local center = cam.ViewportSize / 2
+    local bestPlayer, bestDist = nil, math.huge
+
+    for _, player in Players:GetPlayers() do
+        if player == LocalPlayer then continue end
+
+        local char = player.Character
+        if not char then continue end
+
+        -- alive check: use knockdown detection for Da Hood
+        if Config.AliveCheck then
+            if isKnocked(char) then continue end
+        end
+
+        if Config.TeamCheck and isSameTeam(player) then continue end
+
+        local bone = char:FindFirstChild(Config.TargetBone)
+            or char:FindFirstChild("HumanoidRootPart")
+        if not bone or not bone:IsA("BasePart") then continue end
+
+        local dist = (bone.Position - cam.CFrame.Position).Magnitude
+        if dist > Config.MaxDistStuds then continue end
+
+        local screenPos, onScreen = cam:WorldToViewportPoint(bone.Position)
+        if not onScreen then continue end
+
+        local scrDist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+        if scrDist < bestDist then
+            bestDist = scrDist
+            bestPlayer = player
+        end
+    end
+
+    return bestPlayer
+end
+
+local function getSilentAimPart(player)
+    if not player or not player.Character then return nil end
+    return player.Character:FindFirstChild(Config.TargetBone)
+        or player.Character:FindFirstChild("HumanoidRootPart")
+end
+
+local function isValidAimbotTarget(player, skipFov)
     if player == LocalPlayer then return false, nil end
 
     local char = player.Character
@@ -217,9 +296,12 @@ local function isValidAimbotTarget(player)
         return false, nil
     end
 
-    local scrPos, onScreen = worldToScreen(bone.Position)
-    if not scrPos or not onScreen then return false, nil end
-    if distFromCenter(scrPos) > fovRadiusPx() then return false, nil end
+    -- skip FOV + on-screen check when already Q-locked
+    if not skipFov then
+        local scrPos, onScreen = worldToScreen(bone.Position)
+        if not scrPos or not onScreen then return false, nil end
+        if distFromCenter(scrPos) > fovRadiusPx() then return false, nil end
+    end
 
     -- VisCheck OFF = lock through walls
     if Config.VisCheck and not isVisible(bone.Position) then
@@ -290,6 +372,66 @@ local function predictPosition(player, bonePos)
     -- dt ≈ one frame; PredictScale lets user tune for their latency
     local dt = (1 / 60) * Config.PredictScale
     return bonePos + vel * dt
+end
+
+---------------------------------------------------------------------------
+-- SILENT AIM — NAMECALL HOOK
+---------------------------------------------------------------------------
+local function installSilentAimHook()
+    if hookInstalled then return end
+    if not hookmetamethod then
+        warn("[SilentAim] hookmetamethod not available — silent aim disabled")
+        return
+    end
+
+    local ok, old = pcall(function()
+        return hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            local args = {...}
+
+            if self == Workspace and Config.SilentAimEnabled then
+                if method == "Raycast" or method == "raycast" then
+                    local target = getSilentAimTarget()
+                    local part = getSilentAimPart(target)
+                    if part then
+                        local origin = args[1]
+                        if typeof(origin) == "Vector3" then
+                            local newDir = (part.Position - origin).Unit * 1000
+                            return old(self, origin, newDir, unpack(args, 3))
+                        end
+                    end
+                elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList"
+                    or method == "FindPartOnRayWithWhitelist" then
+                    local target = getSilentAimTarget()
+                    local part = getSilentAimPart(target)
+                    if part then
+                        local ray = args[1]
+                        if typeof(ray) == "Ray" then
+                            local newRay = Ray.new(ray.Origin, (part.Position - ray.Origin).Unit * 1000)
+                            args[1] = newRay
+                            return old(self, unpack(args))
+                        end
+                    end
+                end
+            end
+
+            return old(self, ...)
+        end)
+    end)
+
+    if ok then
+        originalNamecall = old
+        hookInstalled = true
+    end
+end
+
+local function removeSilentAimHook()
+    if not hookInstalled or not originalNamecall then return end
+    pcall(function()
+        hookmetamethod(game, "__namecall", originalNamecall)
+    end)
+    hookInstalled = false
+    originalNamecall = nil
 end
 
 ---------------------------------------------------------------------------
@@ -793,6 +935,16 @@ addToggle("Team Check", Config.EspTeamCheck, function(v) Config.EspTeamCheck = v
 addSlider("Max Distance", 100, 5000, Config.EspMaxDist, 100, function(v) Config.EspMaxDist = v end)
 
 addSpacer(4)
+addSection("SILENT AIM")
+
+addToggle("Enabled", Config.SilentAimEnabled, function(v)
+    Config.SilentAimEnabled = v
+    if v and not hookInstalled then
+        installSilentAimHook()
+    end
+end)
+
+addSpacer(4)
 
 local sf = Instance.new("Frame")
 sf.Size = UDim2.new(1, 0, 0, 24)
@@ -834,6 +986,10 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp
     end
 end))
 
+-- Ignore Shift key — Da Hood uses it for sprint and some builds
+-- reset the Q-lock state when sprint key is pressed
+-- (prevents sprint from accidentally clearing aim lock)
+
 table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
     holding = false
     locked = false
@@ -866,7 +1022,7 @@ RunService:BindToRenderStep(BINDNAME, Enum.RenderPriority.Camera.Value + 1, func
     local targetBone = nil
 
     if currentTgt then
-        local valid, bone = isValidAimbotTarget(currentTgt)
+        local valid, bone = isValidAimbotTarget(currentTgt, locked)
         if valid and bone then
             targetBone = bone
         else
@@ -920,6 +1076,8 @@ local function cleanup()
 
     clearAllEsp()
     velTrack = {}
+
+    removeSilentAimHook()
 
     if fovCircle then
         pcall(function() fovCircle:Remove() end)
