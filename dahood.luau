@@ -18,7 +18,6 @@ end
 local Config = {
     -- Aimbot
     AimbotEnabled = true,
-    ActivationKey = Enum.UserInputType.MouseButton2,  -- hold to aim (unchanged)
     LockKey       = Enum.KeyCode.Q,                   -- press Q to toggle lock
     ToggleKey     = Enum.KeyCode.F1,
     TargetBone    = "Head",
