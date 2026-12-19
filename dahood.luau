@@ -1,1031 +1,953 @@
--- DA HOOD | Aimlock + Silent Aim + ESP
--- PlaceId: 2788229376
--- R6 characters, Tool-based weapons
--- Game data: standard R6 (Head, Torso, Left/Right Arm/Leg, HumanoidRootPart)
---            Tools for weapons, KO/knockdown system
--- NOTE: silent aim hooks — requires executor support for hookfunction or hookmetamethod
---       if your executor doesn't support them, silent aim won't work but aimlock + ESP still will
+--// Roblox Aimbot + ESP — Rivals
+--// Load via: loadstring(game:HttpGet("YOUR_RAW_URL"))()
+--// GUI: ScreenGui parented to CoreGui, draggable, F1 toggle
+--// Coordinate system: Roblox Y-up, left-handed, CFrame row-major
+--// Aimbot: mousemoverel (executor function) — works with game camera, not against it
+assert(mousemoverel, "Your executor doesn't support mousemoverel — aimbot won't work")
 
-----------------------------------------------------------------
--- cleanup on re-execute
-----------------------------------------------------------------
-if getgenv().__DAHOOD_CLEANUP then
-    pcall(getgenv().__DAHOOD_CLEANUP)
+---------------------------------------------------------------------------
+-- CLEANUP PREVIOUS INSTANCE
+---------------------------------------------------------------------------
+if getgenv and getgenv().aimbot_cleanup then
+    pcall(getgenv().aimbot_cleanup)
 end
 
-local running = true
-local connections = {}
-local drawings = {}
-
-local function connect(signal, fn)
-    local conn = signal:Connect(fn)
-    table.insert(connections, conn)
-    return conn
-end
-
-getgenv().__DAHOOD_CLEANUP = function()
-    running = false
-    for _, conn in ipairs(connections) do
-        pcall(function() conn:Disconnect() end)
-    end
-    for _, tbl in pairs(drawings) do
-        if type(tbl) == "table" then
-            for k, d in pairs(tbl) do
-                if k == "skeleton" then
-                    for _, line in ipairs(d) do
-                        pcall(function() line:Remove() end)
-                    end
-                else
-                    pcall(function() d:Remove() end)
-                end
-            end
-        end
-    end
-    if getgenv().__DAHOOD_RENDER then
-        pcall(function()
-            game:GetService("RunService"):UnbindFromRenderStep("DaHoodESP")
-        end)
-    end
-    if getgenv().__DAHOOD_GUI then
-        pcall(function() getgenv().__DAHOOD_GUI:Destroy() end)
-    end
-    -- unhook silent aim
-    if getgenv().__DAHOOD_ORIG_NAMECALL then
-        -- can't cleanly unhook namecall in most executors, it persists until re-inject
-    end
-    connections = {}
-    drawings = {}
-end
-
-----------------------------------------------------------------
--- services
-----------------------------------------------------------------
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local Workspace = game:GetService("Workspace")
-local lp = Players.LocalPlayer
-local cam = Workspace.CurrentCamera
-local mouse = lp:GetMouse()
-
-----------------------------------------------------------------
--- config
-----------------------------------------------------------------
+---------------------------------------------------------------------------
+-- CONFIG
+---------------------------------------------------------------------------
 local Config = {
+    -- Aimbot
+    AimbotEnabled = true,
+    ActivationKey = Enum.UserInputType.MouseButton2,  -- hold to aim (unchanged)
+    LockKey       = Enum.KeyCode.Q,                   -- press Q to toggle lock
+    ToggleKey     = Enum.KeyCode.F1,
+    TargetBone    = "Head",
+    MaxFovDeg     = 90,
+    MaxDistStuds  = 1000,
+    Smoothing     = 1.0,       -- UNCALIBRATED — 1.0 = snap, lower = smoother
+    Prediction    = true,      -- lead moving/falling targets
+    PredictScale  = 1.2,       -- UNCALIBRATED — multiplier on velocity-dt, >1 overleads slightly to compensate input lag
+    TeamCheck     = true,
+    VisCheck      = false,     -- OFF by default: lock through walls
+    AliveCheck    = true,
+
     -- ESP
-    EspEnabled     = true,
-    EspBoxes       = true,
-    EspNames       = true,
-    EspHealth      = true,
-    EspTracers     = true,
-    EspDistance     = true,
-    EspSkeleton    = true,
-    MaxEspDist     = 1000,
+    EspEnabled    = true,
+    EspBoxes      = true,
+    EspNames      = true,
+    EspHealth     = true,
+    EspTracers    = true,
+    EspTeamCheck  = true,
+    EspMaxDist    = 2000,
 
-    -- Aimlock
-    AimlockEnabled = false,
-    AimlockKey     = Enum.KeyCode.Q, -- Q to lock, changeable in GUI
-    AimlockBone    = "Head", -- R6: Head, Torso
-    Smoothing      = 1.0, -- 1.0 = instant snap
-    AimlockFOV     = 350,
-    ShowFOV        = true,
-    WallCheck      = false, -- OFF = lock through walls
-    Prediction     = true, -- lead targets based on velocity
-
-    -- Silent Aim
-    SilentAimEnabled = false, -- redirects bullet ray to nearest target server-side
-    SilentAimFOV   = 400,
-    SilentAimBone  = "Head",
-
-    -- Colors
-    ColorEnemy     = Color3.fromRGB(255, 60, 60),    -- red
-    ColorKO        = Color3.fromRGB(150, 150, 150),  -- gray for knocked players
+    -- Visuals
+    ShowFovCircle  = true,
+    FovCircleColor = Color3.fromRGB(255, 50, 100),
+    EspBoxColor    = Color3.fromRGB(255, 50, 100),
+    EspNameColor   = Color3.fromRGB(255, 255, 255),
+    EspTracerColor = Color3.fromRGB(255, 50, 100),
 }
 
-----------------------------------------------------------------
--- helpers
-----------------------------------------------------------------
-local function screenCenter()
-    local vp = cam.ViewportSize
-    return Vector2.new(vp.X / 2, vp.Y / 2)
+---------------------------------------------------------------------------
+-- SERVICES
+---------------------------------------------------------------------------
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local Workspace        = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+---------------------------------------------------------------------------
+-- STATE
+---------------------------------------------------------------------------
+local holding       = false
+local locked        = false   -- Q toggle lock state
+local currentTgt    = nil
+local guiOpen       = true
+local connections   = {}
+local espObjects    = {}
+local velTrack      = {}  -- [player] = {pos, time, vel}
+
+---------------------------------------------------------------------------
+-- FOV CIRCLE
+---------------------------------------------------------------------------
+local fovCircle = nil
+do
+    local ok, circle = pcall(function()
+        local c = Drawing.new("Circle")
+        c.Thickness    = 1.5
+        c.Filled       = false
+        c.Transparency = 0.7
+        c.Color        = Config.FovCircleColor
+        c.Visible      = Config.ShowFovCircle and Config.AimbotEnabled
+        return c
+    end)
+    if ok then fovCircle = circle end
 end
 
-local function worldToScreen(pos)
-    local sp, onScreen = cam:WorldToViewportPoint(pos)
-    return Vector2.new(sp.X, sp.Y), onScreen, sp.Z
-end
-
-local function isAlive(character)
-    if not character then return false end
-    local hum = character:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return false end
-    return true
-end
-
-local function isKnocked(character)
-    if not character then return false end
-    -- Da Hood KO: the character has a "BodyEffects" folder with "KO" value or ragdolled state
-    local bodyEffects = character:FindFirstChild("BodyEffects")
-    if bodyEffects then
-        local ko = bodyEffects:FindFirstChild("KO")
-        if ko and ko:IsA("BoolValue") and ko.Value == true then
-            return true
+---------------------------------------------------------------------------
+-- DRAWING HELPERS
+---------------------------------------------------------------------------
+local function newDrawing(class, props)
+    local ok, obj = pcall(function()
+        local d = Drawing.new(class)
+        for k, v in pairs(props) do
+            d[k] = v
         end
-        -- alternative: check for Ragdoll
-        local ragdoll = bodyEffects:FindFirstChild("Ragdoll")
-        if ragdoll and ragdoll:IsA("BoolValue") and ragdoll.Value == true then
-            return true
-        end
-    end
-    -- fallback: check if humanoid state is ragdoll/freefall for extended time
-    return false
+        return d
+    end)
+    return ok and obj or nil
 end
 
-local function getTargetBone(character, boneName)
-    local bone = character:FindFirstChild(boneName)
-    if bone then return bone end
-    -- R6 fallbacks
-    bone = character:FindFirstChild("Head")
-    if bone then return bone end
-    bone = character:FindFirstChild("Torso")
-    if bone then return bone end
-    bone = character:FindFirstChild("HumanoidRootPart")
-    return bone
+local function removeDrawing(obj)
+    if obj then pcall(function() obj:Remove() end) end
 end
 
-local function isVisible(origin, target)
-    if not Config.WallCheck then return true end
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {lp.Character, cam}
-    local dir = (target - origin)
-    local result = Workspace:Raycast(origin, dir, params)
-    if not result then return true end
-    return false
-end
-
-----------------------------------------------------------------
--- R6 skeleton connections
-----------------------------------------------------------------
-local SKELETON_BONES = {
-    {"Head", "Torso"},
-    {"Torso", "Left Arm"},
-    {"Torso", "Right Arm"},
-    {"Torso", "Left Leg"},
-    {"Torso", "Right Leg"},
-}
-local NUM_BONES = #SKELETON_BONES
-
-----------------------------------------------------------------
--- drawing factory
-----------------------------------------------------------------
-local function makeEspSet()
-    local box = Drawing.new("Square")
-    box.Thickness = 1
-    box.Filled = false
-    box.Visible = false
-
-    local name = Drawing.new("Text")
-    name.Size = 13
-    name.Center = true
-    name.Outline = true
-    name.Visible = false
-
-    local healthBar = Drawing.new("Line")
-    healthBar.Thickness = 2
-    healthBar.Visible = false
-
-    local healthBarBg = Drawing.new("Line")
-    healthBarBg.Thickness = 2
-    healthBarBg.Color = Color3.fromRGB(40, 40, 40)
-    healthBarBg.Visible = false
-
-    local tracer = Drawing.new("Line")
-    tracer.Thickness = 1
-    tracer.Visible = false
-
-    local distText = Drawing.new("Text")
-    distText.Size = 11
-    distText.Center = true
-    distText.Outline = true
-    distText.Visible = false
-
-    -- skeleton lines
-    local skeleton = {}
-    for i = 1, NUM_BONES do
-        local line = Drawing.new("Line")
-        line.Thickness = 1
-        line.Visible = false
-        skeleton[i] = line
-    end
-
-    return {
-        box = box,
-        name = name,
-        healthBar = healthBar,
-        healthBarBg = healthBarBg,
-        tracer = tracer,
-        distText = distText,
-        skeleton = skeleton,
+---------------------------------------------------------------------------
+-- ESP OBJECT MANAGEMENT
+---------------------------------------------------------------------------
+local function createEspForPlayer(player)
+    if espObjects[player] then return end
+    espObjects[player] = {
+        box       = newDrawing("Square", {Thickness = 1.5, Filled = false, Color = Config.EspBoxColor, Visible = false}),
+        nameTag   = newDrawing("Text", {Size = 13, Center = true, Outline = true, OutlineColor = Color3.new(0,0,0), Color = Config.EspNameColor, Visible = false, Font = 2}),
+        healthBg  = newDrawing("Line", {Thickness = 3, Color = Color3.fromRGB(40, 40, 40), Visible = false}),
+        healthBar = newDrawing("Line", {Thickness = 2, Color = Color3.fromRGB(0, 255, 0), Visible = false}),
+        tracer    = newDrawing("Line", {Thickness = 1.5, Color = Config.EspTracerColor, Visible = false}),
     }
 end
 
-local function hideEspSet(esp)
-    for k, d in pairs(esp) do
-        if k == "skeleton" then
-            for _, line in ipairs(d) do
-                line.Visible = false
-            end
-        else
-            d.Visible = false
-        end
+local function removeEspForPlayer(player)
+    local esp = espObjects[player]
+    if not esp then return end
+    for _, obj in pairs(esp) do
+        removeDrawing(obj)
     end
+    espObjects[player] = nil
 end
 
-----------------------------------------------------------------
--- player ESP storage
-----------------------------------------------------------------
-local playerEsp = {}
-
-local function ensurePlayerEsp(player)
-    if not playerEsp[player] then
-        local esp = makeEspSet()
-        playerEsp[player] = esp
-        drawings["player_" .. player.UserId] = esp
+local function clearAllEsp()
+    for player, _ in pairs(espObjects) do
+        removeEspForPlayer(player)
     end
-    return playerEsp[player]
+    espObjects = {}
 end
 
-local function cleanPlayerEsp(player)
-    local esp = playerEsp[player]
-    if esp then
-        hideEspSet(esp)
-        for k, d in pairs(esp) do
-            if k == "skeleton" then
-                for _, line in ipairs(d) do
-                    pcall(function() line:Remove() end)
-                end
-            else
-                pcall(function() d:Remove() end)
-            end
-        end
-        playerEsp[player] = nil
-        drawings["player_" .. player.UserId] = nil
-    end
+---------------------------------------------------------------------------
+-- HELPERS
+---------------------------------------------------------------------------
+local function worldToScreen(worldPos)
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil, false end
+    local sp, onScreen = cam:WorldToViewportPoint(worldPos)
+    return Vector3.new(sp.X, sp.Y, sp.Z), onScreen
 end
 
-----------------------------------------------------------------
--- aimbot FOV circles
-----------------------------------------------------------------
-local fovCircle = Drawing.new("Circle")
-fovCircle.Thickness = 1
-fovCircle.Color = Color3.fromRGB(255, 255, 255)
-fovCircle.Transparency = 0.4
-fovCircle.Filled = false
-fovCircle.NumSides = 60
-fovCircle.Visible = false
-
-local silentFovCircle = Drawing.new("Circle")
-silentFovCircle.Thickness = 1
-silentFovCircle.Color = Color3.fromRGB(255, 180, 50)
-silentFovCircle.Transparency = 0.3
-silentFovCircle.Filled = false
-silentFovCircle.NumSides = 60
-silentFovCircle.Visible = false
-
-----------------------------------------------------------------
--- aimbot state
-----------------------------------------------------------------
-local aimTarget = nil
-local aiming = false
-local lastBonePos = {}
-
--- silent aim target (closest to crosshair)
-getgenv().__DAHOOD_SILENT_TARGET = nil
-
-----------------------------------------------------------------
--- get closest player to crosshair for silent aim
-----------------------------------------------------------------
-local function getSilentAimTarget()
-    if not Config.SilentAimEnabled then return nil end
-
-    local center = screenCenter()
-    local bestPlayer = nil
-    local bestDist = Config.SilentAimFOV
-    local myChar = lp.Character
-    local myPos = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    myPos = myPos and myPos.Position
-    if not myPos then return nil end
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player == lp then continue end
-        local character = player.Character
-        if not isAlive(character) then continue end
-        if isKnocked(character) then continue end
-
-        local bone = getTargetBone(character, Config.SilentAimBone)
-        if not bone then continue end
-
-        local sp, onScreen = worldToScreen(bone.Position)
-        if not onScreen then continue end
-
-        local screenDist = (sp - center).Magnitude
-        if screenDist > Config.SilentAimFOV then continue end
-
-        if Config.WallCheck and not isVisible(cam.CFrame.Position, bone.Position) then
-            continue
-        end
-
-        if screenDist < bestDist then
-            bestDist = screenDist
-            bestPlayer = player
-        end
-    end
-
-    return bestPlayer
+local function screenCenter()
+    local cam = Workspace.CurrentCamera
+    if not cam then return Vector2.new(0, 0) end
+    return Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
 end
 
-----------------------------------------------------------------
--- silent aim hook
--- hooks the remote fire to redirect hit position to target
-----------------------------------------------------------------
-local function setupSilentAim()
-    -- try hookmetamethod first (most executors), then hookfunction
-    if not hookmetamethod and not hookfunction then
-        warn("[Da Hood] Silent aim unavailable — executor doesn't support hookmetamethod or hookfunction")
-        return
-    end
-
-    if hookmetamethod then
-        local oldNamecall
-        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-            local method = getnamecallmethod()
-
-            if Config.SilentAimEnabled and method == "FireServer" then
-                local args = {...}
-                local remoteName = self.Name
-
-                -- Da Hood weapon remotes typically pass a hit position or CFrame
-                -- Common remote names: "ShootEvent", weapon fire events
-                -- We redirect the mouse hit position to the target's bone
-                local silentTarget = getgenv().__DAHOOD_SILENT_TARGET
-                if silentTarget and silentTarget.Character then
-                    local bone = getTargetBone(silentTarget.Character, Config.SilentAimBone)
-                    if bone then
-                        -- look for Vector3 or CFrame args that could be the aim position
-                        for i, arg in ipairs(args) do
-                            if typeof(arg) == "Vector3" then
-                                args[i] = bone.Position
-                            elseif typeof(arg) == "CFrame" then
-                                args[i] = CFrame.new(bone.Position)
-                            end
-                        end
-                        return oldNamecall(self, unpack(args))
-                    end
-                end
-            end
-
-            return oldNamecall(self, ...)
-        end)
-        getgenv().__DAHOOD_ORIG_NAMECALL = oldNamecall
-    end
+local function distFromCenter(screenPt)
+    local c = screenCenter()
+    return (Vector2.new(screenPt.X, screenPt.Y) - c).Magnitude
 end
 
--- try to set up silent aim (won't error if executor doesn't support it)
-pcall(setupSilentAim)
-
-----------------------------------------------------------------
--- render loop
-----------------------------------------------------------------
-local function renderStep()
-    if not running then return end
-
-    local myChar = lp.Character
-    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    local myPos = myRoot and myRoot.Position
-    local center = screenCenter()
-
-    -- FOV circles
-    fovCircle.Position = center
-    fovCircle.Radius = Config.AimlockFOV
-    fovCircle.Visible = Config.ShowFOV and Config.AimlockEnabled
-
-    silentFovCircle.Position = center
-    silentFovCircle.Radius = Config.SilentAimFOV
-    silentFovCircle.Visible = Config.ShowFOV and Config.SilentAimEnabled
-
-    -- update silent aim target
-    getgenv().__DAHOOD_SILENT_TARGET = getSilentAimTarget()
-
-    ----------------------------------------------------------------
-    -- player ESP
-    ----------------------------------------------------------------
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player == lp then continue end
-
-        local esp = ensurePlayerEsp(player)
-        local character = player.Character
-
-        if not Config.EspEnabled or not character or not myPos then
-            hideEspSet(esp)
-            continue
-        end
-
-        local hum = character:FindFirstChildOfClass("Humanoid")
-        if not hum then
-            hideEspSet(esp)
-            continue
-        end
-
-        local root = character:FindFirstChild("HumanoidRootPart")
-        local head = character:FindFirstChild("Head")
-        if not root then
-            hideEspSet(esp)
-            continue
-        end
-
-        local dist = (root.Position - myPos).Magnitude
-        if dist > Config.MaxEspDist then
-            hideEspSet(esp)
-            continue
-        end
-
-        local knocked = isKnocked(character)
-        local dead = hum.Health <= 0
-
-        if dead then
-            hideEspSet(esp)
-            continue
-        end
-
-        local rootScreen, rootOnScreen, rootZ = worldToScreen(root.Position)
-
-        if not rootOnScreen and rootZ <= 0 then
-            hideEspSet(esp)
-            continue
-        end
-
-        local color = knocked and Config.ColorKO or Config.ColorEnemy
-        local hp = hum.Health
-        local maxHp = hum.MaxHealth
-
-        -- box sizing from head to feet
-        local headPos = head and head.Position + Vector3.new(0, 1, 0) or root.Position + Vector3.new(0, 2, 0)
-        local feetPos = root.Position - Vector3.new(0, 3, 0)
-        local headScreen = worldToScreen(headPos)
-        local feetScreen = worldToScreen(feetPos)
-
-        local boxH = math.abs(feetScreen.Y - headScreen.Y)
-        local boxW = boxH * 0.55
-
-        -- box
-        if Config.EspBoxes and rootOnScreen then
-            esp.box.Size = Vector2.new(boxW, boxH)
-            esp.box.Position = Vector2.new(rootScreen.X - boxW / 2, headScreen.Y)
-            esp.box.Color = color
-            esp.box.Visible = true
-        else
-            esp.box.Visible = false
-        end
-
-        -- name
-        local koTag = knocked and " [KO]" or ""
-        if Config.EspNames then
-            esp.name.Text = player.DisplayName .. koTag
-            esp.name.Position = Vector2.new(rootScreen.X, headScreen.Y - 16)
-            esp.name.Color = color
-            esp.name.Visible = rootOnScreen
-        else
-            esp.name.Visible = false
-        end
-
-        -- health bar
-        if Config.EspHealth and rootOnScreen then
-            local barX = rootScreen.X - boxW / 2 - 4
-            local barTop = headScreen.Y
-            local barBot = headScreen.Y + boxH
-            local hpFrac = math.clamp(hp / maxHp, 0, 1)
-            local barFilled = barBot - (boxH * hpFrac)
-
-            esp.healthBarBg.From = Vector2.new(barX, barTop)
-            esp.healthBarBg.To = Vector2.new(barX, barBot)
-            esp.healthBarBg.Visible = true
-
-            local hpColor = Color3.fromRGB(255 * (1 - hpFrac), 255 * hpFrac, 0)
-            esp.healthBar.From = Vector2.new(barX, barFilled)
-            esp.healthBar.To = Vector2.new(barX, barBot)
-            esp.healthBar.Color = hpColor
-            esp.healthBar.Visible = true
-        else
-            esp.healthBar.Visible = false
-            esp.healthBarBg.Visible = false
-        end
-
-        -- tracer
-        if Config.EspTracers then
-            esp.tracer.From = Vector2.new(center.X, cam.ViewportSize.Y)
-            esp.tracer.To = rootScreen
-            esp.tracer.Color = color
-            esp.tracer.Visible = rootOnScreen
-        else
-            esp.tracer.Visible = false
-        end
-
-        -- distance
-        if Config.EspDistance and rootOnScreen then
-            esp.distText.Text = math.floor(dist) .. "m"
-            esp.distText.Position = Vector2.new(rootScreen.X, headScreen.Y + boxH + 2)
-            esp.distText.Color = color
-            esp.distText.Visible = true
-        else
-            esp.distText.Visible = false
-        end
-
-        -- skeleton
-        if Config.EspSkeleton and rootOnScreen then
-            for i, bonePair in ipairs(SKELETON_BONES) do
-                local partA = character:FindFirstChild(bonePair[1])
-                local partB = character:FindFirstChild(bonePair[2])
-                local line = esp.skeleton[i]
-                if partA and partB then
-                    local spA, onA = worldToScreen(partA.Position)
-                    local spB, onB = worldToScreen(partB.Position)
-                    if onA and onB then
-                        line.From = spA
-                        line.To = spB
-                        line.Color = color
-                        line.Visible = true
-                    else
-                        line.Visible = false
-                    end
-                else
-                    line.Visible = false
-                end
-            end
-        else
-            for i = 1, NUM_BONES do
-                esp.skeleton[i].Visible = false
-            end
-        end
-    end
-
-    ----------------------------------------------------------------
-    -- aimlock
-    ----------------------------------------------------------------
-    if Config.AimlockEnabled and aiming and myPos then
-        local bestPlayer = nil
-        local bestDist = Config.AimlockFOV
-
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player == lp then continue end
-            local character = player.Character
-            if not isAlive(character) then continue end
-            if isKnocked(character) then continue end -- don't lock onto KO'd players
-
-            local bone = getTargetBone(character, Config.AimlockBone)
-            if not bone then continue end
-
-            local sp, onScreen = worldToScreen(bone.Position)
-            if not onScreen then continue end
-
-            local screenDist = (sp - center).Magnitude
-            if screenDist > Config.AimlockFOV then continue end
-
-            if Config.WallCheck and not isVisible(cam.CFrame.Position, bone.Position) then
-                continue
-            end
-
-            if screenDist < bestDist then
-                bestDist = screenDist
-                bestPlayer = player
-            end
-        end
-
-        aimTarget = bestPlayer
-
-        if aimTarget and aimTarget.Character then
-            local bone = getTargetBone(aimTarget.Character, Config.AimlockBone)
-            if bone then
-                local bonePos = bone.Position
-
-                -- velocity prediction
-                local aimPos = bonePos
-                if Config.Prediction then
-                    local lastPos = lastBonePos[aimTarget]
-                    if lastPos then
-                        local velocity = bonePos - lastPos
-                        aimPos = bonePos + velocity * 2
-                    end
-                    lastBonePos[aimTarget] = bonePos
-                end
-
-                local sp, onScreen = worldToScreen(aimPos)
-                if onScreen then
-                    local dx = sp.X - center.X
-                    local dy = sp.Y - center.Y
-
-                    local mx = (dx >= 0) and math.ceil(dx) or math.floor(dx)
-                    local my = (dy >= 0) and math.ceil(dy) or math.floor(dy)
-                    if mx ~= 0 or my ~= 0 then
-                        mousemoverel(mx, my)
-                    end
-                end
-            end
-        else
-            if aimTarget then lastBonePos[aimTarget] = nil end
-        end
-    end
+local function fovRadiusPx()
+    local cam = Workspace.CurrentCamera
+    if not cam then return 100 end
+    local halfFovRad = math.rad(Config.MaxFovDeg / 2)
+    return math.tan(halfFovRad) * (cam.ViewportSize.Y / 2)
 end
 
-getgenv().__DAHOOD_RENDER = true
-RunService:BindToRenderStep("DaHoodESP", Enum.RenderPriority.Camera.Value + 1, renderStep)
+local function isVisible(targetPos)
+    local cam = Workspace.CurrentCamera
+    if not cam then return false end
+    local origin = cam.CFrame.Position
+    local dir = targetPos - origin
+    local dist = dir.Magnitude
+    if dist < 0.1 then return true end
 
-----------------------------------------------------------------
--- input
-----------------------------------------------------------------
-local waitingForKeybind = false
-
-local function checkAimlockInput(input)
-    local key = Config.AimlockKey
-    if typeof(key) == "EnumItem" then
-        if key.EnumType == Enum.KeyCode then
-            return input.KeyCode == key
-        elseif key.EnumType == Enum.UserInputType then
-            return input.UserInputType == key
-        end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filterList = {}
+    if LocalPlayer.Character then
+        table.insert(filterList, LocalPlayer.Character)
     end
+    params.FilterDescendantsInstances = filterList
+
+    return Workspace:Raycast(origin, dir.Unit * (dist - 0.5), params) == nil
+end
+
+local function isSameTeam(player)
+    -- Rivals uses the "TeamID" attribute (string) on each player
+    local myTeam = LocalPlayer:GetAttribute("TeamID")
+    local theirTeam = player:GetAttribute("TeamID")
+    if myTeam and theirTeam and myTeam ~= "" and theirTeam ~= "" then
+        return myTeam == theirTeam
+    end
+    -- empty/nil TeamID = FFA/duels, nobody is a teammate
     return false
 end
 
-connect(UserInputService.InputBegan, function(input, gpe)
-    -- keybind capture mode
-    if waitingForKeybind then
-        if input.UserInputType == Enum.UserInputType.Keyboard then
-            Config.AimlockKey = input.KeyCode
-            waitingForKeybind = false
-            if getgenv().__DAHOOD_KEYBIND_LABEL then
-                getgenv().__DAHOOD_KEYBIND_LABEL.Text = "Aimlock Key: " .. input.KeyCode.Name
-            end
-            if getgenv().__DAHOOD_KEYBIND_BTN then
-                getgenv().__DAHOOD_KEYBIND_BTN.Text = input.KeyCode.Name
-            end
-        elseif input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.MouseButton2 then
-            Config.AimlockKey = input.UserInputType
-            waitingForKeybind = false
-            local name = input.UserInputType == Enum.UserInputType.MouseButton1 and "LMB" or "RMB"
-            if getgenv().__DAHOOD_KEYBIND_LABEL then
-                getgenv().__DAHOOD_KEYBIND_LABEL.Text = "Aimlock Key: " .. name
-            end
-            if getgenv().__DAHOOD_KEYBIND_BTN then
-                getgenv().__DAHOOD_KEYBIND_BTN.Text = name
+local function isValidAimbotTarget(player)
+    if player == LocalPlayer then return false, nil end
+
+    local char = player.Character
+    if not char then return false, nil end
+
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if Config.AliveCheck then
+        if not humanoid or humanoid.Health <= 0 then return false, nil end
+    end
+
+    local bone = char:FindFirstChild(Config.TargetBone)
+        or char:FindFirstChild("HumanoidRootPart")
+    if not bone or not bone:IsA("BasePart") then return false, nil end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return false, nil end
+    if (bone.Position - cam.CFrame.Position).Magnitude > Config.MaxDistStuds then
+        return false, nil
+    end
+
+    if Config.TeamCheck and isSameTeam(player) then
+        return false, nil
+    end
+
+    local scrPos, onScreen = worldToScreen(bone.Position)
+    if not scrPos or not onScreen then return false, nil end
+    if distFromCenter(scrPos) > fovRadiusPx() then return false, nil end
+
+    -- VisCheck OFF = lock through walls
+    if Config.VisCheck and not isVisible(bone.Position) then
+        return false, nil
+    end
+
+    return true, bone
+end
+
+local function getBestTarget()
+    local bestPlayer, bestBone, bestDist = nil, nil, math.huge
+    for _, player in Players:GetPlayers() do
+        local valid, bone = isValidAimbotTarget(player)
+        if valid and bone then
+            local sp = worldToScreen(bone.Position)
+            if sp then
+                local d = distFromCenter(sp)
+                if d < bestDist then
+                    bestDist, bestPlayer, bestBone = d, player, bone
+                end
             end
         end
-        return
+    end
+    return bestPlayer, bestBone
+end
+
+---------------------------------------------------------------------------
+-- VELOCITY PREDICTION
+---------------------------------------------------------------------------
+local EMA_ALPHA = 0.4  -- exponential moving average weight for smoothing velocity
+
+local function updateVelocity(player, bonePos)
+    local now = tick()
+    local data = velTrack[player]
+
+    if not data then
+        velTrack[player] = {pos = bonePos, time = now, vel = Vector3.zero}
+        return Vector3.zero
     end
 
-    -- aimlock: ignore gpe so it works with weapon system
-    if checkAimlockInput(input) then
-        aiming = true
+    local dt = now - data.time
+    if dt < 0.001 then return data.vel end  -- same frame, reuse last
+
+    local rawVel = (bonePos - data.pos) / dt
+
+    -- reject teleport spikes (> 200 studs/s ≈ impossible normal movement)
+    if rawVel.Magnitude > 200 then
+        data.pos = bonePos
+        data.time = now
+        data.vel = Vector3.zero
+        return Vector3.zero
     end
-    if input.KeyCode == Enum.KeyCode.F1 then
-        if getgenv().__DAHOOD_GUI then
-            getgenv().__DAHOOD_GUI.Enabled = not getgenv().__DAHOOD_GUI.Enabled
+
+    -- EMA smooth so jitter doesn't whip the crosshair around
+    data.vel = data.vel:Lerp(rawVel, EMA_ALPHA)
+    data.pos = bonePos
+    data.time = now
+
+    return data.vel
+end
+
+local function predictPosition(player, bonePos)
+    if not Config.Prediction then return bonePos end
+
+    local vel = updateVelocity(player, bonePos)
+    if vel.Magnitude < 0.5 then return bonePos end  -- basically still, skip
+
+    -- dt ≈ one frame; PredictScale lets user tune for their latency
+    local dt = (1 / 60) * Config.PredictScale
+    return bonePos + vel * dt
+end
+
+---------------------------------------------------------------------------
+-- ESP UPDATE
+---------------------------------------------------------------------------
+local function updateEsp()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local vpSize = cam.ViewportSize
+
+    for _, player in Players:GetPlayers() do
+        if player == LocalPlayer then continue end
+
+        createEspForPlayer(player)
+        local esp = espObjects[player]
+        if not esp then continue end
+
+        local char = player.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+        local head = char and char:FindFirstChild("Head")
+
+        local shouldShow = Config.EspEnabled
+            and char ~= nil
+            and rootPart ~= nil
+            and humanoid ~= nil
+            and humanoid.Health > 0
+
+        if shouldShow and Config.EspTeamCheck and isSameTeam(player) then
+            shouldShow = false
+        end
+
+        if shouldShow then
+            local dist = (rootPart.Position - cam.CFrame.Position).Magnitude
+            if dist > Config.EspMaxDist then shouldShow = false end
+        end
+
+        if not shouldShow then
+            for _, obj in pairs(esp) do
+                if obj then obj.Visible = false end
+            end
+            continue
+        end
+
+        local rootPos = rootPart.Position
+        local headPos = head and head.Position or (rootPos + Vector3.new(0, 2, 0))
+
+        local topWorld = headPos + Vector3.new(0, 1, 0)
+        local botWorld = rootPos - Vector3.new(0, 3, 0)
+
+        local topScreen, topOn = worldToScreen(topWorld)
+        local botScreen, botOn = worldToScreen(botWorld)
+
+        if not topScreen or not botScreen or (not topOn and not botOn) then
+            for _, obj in pairs(esp) do
+                if obj then obj.Visible = false end
+            end
+            continue
+        end
+
+        local boxHeight = math.abs(botScreen.Y - topScreen.Y)
+        local boxWidth = boxHeight * 0.55
+        local boxX = topScreen.X - boxWidth / 2
+        local boxY = topScreen.Y
+        local dist = (rootPos - cam.CFrame.Position).Magnitude
+
+        -- Box
+        if esp.box then
+            esp.box.Visible = Config.EspBoxes
+            esp.box.Size = Vector2.new(boxWidth, boxHeight)
+            esp.box.Position = Vector2.new(boxX, boxY)
+            esp.box.Color = Config.EspBoxColor
+        end
+
+        -- Name + distance
+        if esp.nameTag then
+            esp.nameTag.Visible = Config.EspNames
+            esp.nameTag.Text = player.DisplayName .. " [" .. math.floor(dist) .. "m]"
+            esp.nameTag.Position = Vector2.new(topScreen.X, boxY - 16)
+            esp.nameTag.Color = Config.EspNameColor
+        end
+
+        -- Health bar (left side)
+        if esp.healthBg and esp.healthBar and humanoid then
+            local healthPct = math.clamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
+            local barX = boxX - 5
+            local barTop = boxY
+            local barBot = boxY + boxHeight
+            local barFillBot = barBot - (boxHeight * healthPct)
+
+            esp.healthBg.Visible = Config.EspHealth
+            esp.healthBg.From = Vector2.new(barX, barTop)
+            esp.healthBg.To = Vector2.new(barX, barBot)
+
+            esp.healthBar.Visible = Config.EspHealth
+            esp.healthBar.From = Vector2.new(barX, barFillBot)
+            esp.healthBar.To = Vector2.new(barX, barBot)
+            local r = 1 - healthPct
+            local g = healthPct
+            esp.healthBar.Color = Color3.new(math.min(r * 2, 1), math.min(g * 2, 1), 0)
+        end
+
+        -- Tracer
+        if esp.tracer then
+            esp.tracer.Visible = Config.EspTracers
+            esp.tracer.From = Vector2.new(vpSize.X / 2, vpSize.Y)
+            esp.tracer.To = Vector2.new(topScreen.X, boxY + boxHeight)
+            esp.tracer.Color = Config.EspTracerColor
         end
     end
-end)
+end
 
-connect(UserInputService.InputEnded, function(input)
-    if checkAimlockInput(input) then
-        aiming = false
-        aimTarget = nil
-    end
-end)
+---------------------------------------------------------------------------
+-- PLAYER REMOVAL
+---------------------------------------------------------------------------
+table.insert(connections, Players.PlayerRemoving:Connect(function(player)
+    removeEspForPlayer(player)
+    velTrack[player] = nil
+    if currentTgt == player then currentTgt = nil end
+end))
 
-connect(Players.PlayerRemoving, function(player)
-    cleanPlayerEsp(player)
-    lastBonePos[player] = nil
-end)
-
-----------------------------------------------------------------
+---------------------------------------------------------------------------
 -- GUI
-----------------------------------------------------------------
+---------------------------------------------------------------------------
 local gui = Instance.new("ScreenGui")
-gui.Name = "DaHoodCheat"
+gui.Name = "AimbotGUI_" .. tostring(math.random(100000, 999999))
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-pcall(function() gui.Parent = game:GetService("CoreGui") end)
-if not gui.Parent then gui.Parent = lp.PlayerGui end
-getgenv().__DAHOOD_GUI = gui
+
+local ok = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+if not ok then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local Colors = {
+    bg        = Color3.fromRGB(25, 25, 35),
+    header    = Color3.fromRGB(255, 50, 100),
+    surface   = Color3.fromRGB(35, 35, 50),
+    text      = Color3.fromRGB(230, 230, 240),
+    textDim   = Color3.fromRGB(150, 150, 170),
+    accent    = Color3.fromRGB(255, 80, 120),
+    toggleOn  = Color3.fromRGB(255, 50, 100),
+    toggleOff = Color3.fromRGB(60, 60, 80),
+    slider    = Color3.fromRGB(255, 50, 100),
+    sliderBg  = Color3.fromRGB(50, 50, 70),
+}
 
 local mainFrame = Instance.new("Frame")
-mainFrame.Name = "Main"
-mainFrame.Size = UDim2.new(0, 260, 0, 480)
-mainFrame.Position = UDim2.new(0, 20, 0.5, -240)
-mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 260, 0, 0)
+mainFrame.Position = UDim2.new(0, 20, 0, 20)
+mainFrame.BackgroundColor3 = Colors.bg
 mainFrame.BorderSizePixel = 0
 mainFrame.Parent = gui
+
 Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+local uiStroke = Instance.new("UIStroke", mainFrame)
+uiStroke.Color = Color3.fromRGB(60, 60, 80)
+uiStroke.Thickness = 1
 
--- title bar
-local titleBar = Instance.new("Frame")
-titleBar.Name = "TitleBar"
-titleBar.Size = UDim2.new(1, 0, 0, 36)
-titleBar.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
-titleBar.BorderSizePixel = 0
-titleBar.Parent = mainFrame
-Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
-local titleFix = Instance.new("Frame")
-titleFix.Size = UDim2.new(1, 0, 0, 10)
-titleFix.Position = UDim2.new(0, 0, 1, -10)
-titleFix.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
-titleFix.BorderSizePixel = 0
-titleFix.Parent = titleBar
+local uiLayout = Instance.new("UIListLayout", mainFrame)
+uiLayout.SortOrder = Enum.SortOrder.LayoutOrder
+uiLayout.Padding = UDim.new(0, 0)
 
-local titleText = Instance.new("TextLabel")
-titleText.Size = UDim2.new(1, -10, 1, 0)
-titleText.Position = UDim2.new(0, 10, 0, 0)
-titleText.BackgroundTransparency = 1
-titleText.Text = "DA HOOD  |  F1 Toggle"
-titleText.TextColor3 = Color3.new(1, 1, 1)
-titleText.TextSize = 14
-titleText.Font = Enum.Font.GothamBold
-titleText.TextXAlignment = Enum.TextXAlignment.Left
-titleText.Parent = titleBar
+uiLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    mainFrame.Size = UDim2.new(0, 260, 0, uiLayout.AbsoluteContentSize.Y)
+end)
 
--- drag
+-- Header
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 36)
+header.BackgroundColor3 = Colors.header
+header.BorderSizePixel = 0
+header.LayoutOrder = 0
+header.Parent = mainFrame
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 8)
+
+local hMask = Instance.new("Frame", header)
+hMask.Size = UDim2.new(1, 0, 0, 10)
+hMask.Position = UDim2.new(0, 0, 1, -10)
+hMask.BackgroundColor3 = Colors.header
+hMask.BorderSizePixel = 0
+
+local titleLbl = Instance.new("TextLabel", header)
+titleLbl.Size = UDim2.new(1, -40, 1, 0)
+titleLbl.Position = UDim2.new(0, 12, 0, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "Rivals"
+titleLbl.TextColor3 = Color3.new(1, 1, 1)
+titleLbl.TextSize = 15
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local closeBtn = Instance.new("TextButton", header)
+closeBtn.Size = UDim2.new(0, 30, 0, 30)
+closeBtn.Position = UDim2.new(1, -33, 0, 3)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Text = "—"
+closeBtn.TextColor3 = Color3.new(1, 1, 1)
+closeBtn.TextSize = 16
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.MouseButton1Click:Connect(function()
+    guiOpen = false
+    mainFrame.Visible = false
+end)
+
+-- Dragging
 local dragging, dragStart, startPos = false, nil, nil
-connect(titleBar.InputBegan, function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
         dragging = true
         dragStart = input.Position
         startPos = mainFrame.Position
     end
 end)
-connect(UserInputService.InputChanged, function(input)
-    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+header.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
         local delta = input.Position - dragStart
         mainFrame.Position = UDim2.new(
             startPos.X.Scale, startPos.X.Offset + delta.X,
             startPos.Y.Scale, startPos.Y.Offset + delta.Y
         )
     end
-end)
-connect(UserInputService.InputEnded, function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        dragging = false
-    end
-end)
+end))
 
--- scroll frame
-local scrollFrame = Instance.new("ScrollingFrame")
-scrollFrame.Name = "Controls"
-scrollFrame.Size = UDim2.new(1, -10, 1, -42)
-scrollFrame.Position = UDim2.new(0, 5, 0, 38)
-scrollFrame.BackgroundTransparency = 1
-scrollFrame.ScrollBarThickness = 3
-scrollFrame.ScrollBarImageColor3 = Color3.fromRGB(200, 50, 50)
-scrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
-scrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-scrollFrame.Parent = mainFrame
-
-local listLayout = Instance.new("UIListLayout")
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-listLayout.Padding = UDim.new(0, 4)
-listLayout.Parent = scrollFrame
-
-local layoutOrder = 0
+---------------------------------------------------------------------------
+-- GUI FACTORIES
+---------------------------------------------------------------------------
+local orderCounter = 0
+local function nextOrder() orderCounter += 1 return orderCounter end
 
 local function addSection(text)
-    layoutOrder = layoutOrder + 1
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(1, 0, 0, 24)
-    lbl.BackgroundTransparency = 1
-    lbl.Text = "— " .. text .. " —"
-    lbl.TextColor3 = Color3.fromRGB(200, 50, 50)
-    lbl.TextSize = 12
-    lbl.Font = Enum.Font.GothamBold
-    lbl.LayoutOrder = layoutOrder
-    lbl.Parent = scrollFrame
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(1, 0, 0, 28)
+    f.BackgroundTransparency = 1
+    f.LayoutOrder = nextOrder()
+    f.Parent = mainFrame
+    local l = Instance.new("TextLabel", f)
+    l.Size = UDim2.new(1, -16, 1, 0)
+    l.Position = UDim2.new(0, 12, 0, 0)
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextColor3 = Colors.textDim
+    l.TextSize = 11
+    l.Font = Enum.Font.GothamBold
+    l.TextXAlignment = Enum.TextXAlignment.Left
 end
 
 local function addToggle(text, default, callback)
-    layoutOrder = layoutOrder + 1
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(1, 0, 0, 28)
-    frame.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
-    frame.BorderSizePixel = 0
-    frame.LayoutOrder = layoutOrder
-    frame.Parent = scrollFrame
-    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
-
-    local label = Instance.new("TextLabel")
-    label.Size = UDim2.new(1, -50, 1, 0)
-    label.Position = UDim2.new(0, 8, 0, 0)
-    label.BackgroundTransparency = 1
-    label.Text = text
-    label.TextColor3 = Color3.fromRGB(200, 200, 200)
-    label.TextSize = 12
-    label.Font = Enum.Font.Gotham
-    label.TextXAlignment = Enum.TextXAlignment.Left
-    label.Parent = frame
-
-    local toggleBg = Instance.new("Frame")
-    toggleBg.Size = UDim2.new(0, 36, 0, 18)
-    toggleBg.Position = UDim2.new(1, -44, 0.5, -9)
-    toggleBg.BorderSizePixel = 0
-    toggleBg.Parent = frame
-    Instance.new("UICorner", toggleBg).CornerRadius = UDim.new(1, 0)
-
-    local toggleDot = Instance.new("Frame")
-    toggleDot.Size = UDim2.new(0, 14, 0, 14)
-    toggleDot.BorderSizePixel = 0
-    toggleDot.BackgroundColor3 = Color3.new(1, 1, 1)
-    toggleDot.Parent = toggleBg
-    Instance.new("UICorner", toggleDot).CornerRadius = UDim.new(1, 0)
-
     local state = default
-    local function update()
-        if state then
-            toggleBg.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
-            toggleDot.Position = UDim2.new(1, -16, 0.5, -7)
-        else
-            toggleBg.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
-            toggleDot.Position = UDim2.new(0, 2, 0.5, -7)
-        end
-    end
-    update()
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrder()
+    row.Parent = mainFrame
 
-    local btn = Instance.new("TextButton")
+    local l = Instance.new("TextLabel", row)
+    l.Size = UDim2.new(1, -60, 1, 0)
+    l.Position = UDim2.new(0, 16, 0, 0)
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextColor3 = Colors.text
+    l.TextSize = 13
+    l.Font = Enum.Font.Gotham
+    l.TextXAlignment = Enum.TextXAlignment.Left
+
+    local tf = Instance.new("Frame", row)
+    tf.Size = UDim2.new(0, 36, 0, 18)
+    tf.Position = UDim2.new(1, -50, 0.5, -9)
+    tf.BackgroundColor3 = state and Colors.toggleOn or Colors.toggleOff
+    tf.BorderSizePixel = 0
+    Instance.new("UICorner", tf).CornerRadius = UDim.new(0, 9)
+
+    local knob = Instance.new("Frame", tf)
+    knob.Size = UDim2.new(0, 14, 0, 14)
+    knob.Position = state and UDim2.new(1, -16, 0.5, -7) or UDim2.new(0, 2, 0.5, -7)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(0, 7)
+
+    local btn = Instance.new("TextButton", tf)
     btn.Size = UDim2.new(1, 0, 1, 0)
     btn.BackgroundTransparency = 1
     btn.Text = ""
-    btn.Parent = frame
-    connect(btn.MouseButton1Click, function()
+    btn.MouseButton1Click:Connect(function()
         state = not state
-        update()
-        callback(state)
+        tf.BackgroundColor3 = state and Colors.toggleOn or Colors.toggleOff
+        TweenService:Create(knob, TweenInfo.new(0.15), {
+            Position = state and UDim2.new(1, -16, 0.5, -7) or UDim2.new(0, 2, 0.5, -7)
+        }):Play()
+        if callback then callback(state) end
     end)
-
-    return frame
 end
 
-local function addSlider(text, min, max, default, callback)
-    layoutOrder = layoutOrder + 1
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(1, 0, 0, 40)
-    frame.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
-    frame.BorderSizePixel = 0
-    frame.LayoutOrder = layoutOrder
-    frame.Parent = scrollFrame
-    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+local function addSlider(text, min, max, default, step, callback)
+    local value = default
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 44)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrder()
+    row.Parent = mainFrame
 
-    local valLabel = Instance.new("TextLabel")
-    valLabel.Size = UDim2.new(1, -10, 0, 16)
-    valLabel.Position = UDim2.new(0, 8, 0, 2)
-    valLabel.BackgroundTransparency = 1
-    valLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
-    valLabel.TextSize = 11
-    valLabel.Font = Enum.Font.Gotham
-    valLabel.TextXAlignment = Enum.TextXAlignment.Left
-    valLabel.Parent = frame
+    local l = Instance.new("TextLabel", row)
+    l.Size = UDim2.new(0.6, 0, 0, 18)
+    l.Position = UDim2.new(0, 16, 0, 2)
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextColor3 = Colors.text
+    l.TextSize = 13
+    l.Font = Enum.Font.Gotham
+    l.TextXAlignment = Enum.TextXAlignment.Left
 
-    local sliderBg = Instance.new("Frame")
-    sliderBg.Size = UDim2.new(1, -16, 0, 6)
-    sliderBg.Position = UDim2.new(0, 8, 0, 26)
-    sliderBg.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
-    sliderBg.BorderSizePixel = 0
-    sliderBg.Parent = frame
-    Instance.new("UICorner", sliderBg).CornerRadius = UDim.new(1, 0)
+    local vl = Instance.new("TextLabel", row)
+    vl.Size = UDim2.new(0.3, 0, 0, 18)
+    vl.Position = UDim2.new(0.65, 0, 0, 2)
+    vl.BackgroundTransparency = 1
+    vl.Text = tostring(default)
+    vl.TextColor3 = Colors.accent
+    vl.TextSize = 13
+    vl.Font = Enum.Font.GothamBold
+    vl.TextXAlignment = Enum.TextXAlignment.Right
 
-    local sliderFill = Instance.new("Frame")
-    sliderFill.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
-    sliderFill.BorderSizePixel = 0
-    sliderFill.Parent = sliderBg
-    Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(1, 0)
+    local track = Instance.new("Frame", row)
+    track.Size = UDim2.new(1, -32, 0, 6)
+    track.Position = UDim2.new(0, 16, 0, 28)
+    track.BackgroundColor3 = Colors.sliderBg
+    track.BorderSizePixel = 0
+    Instance.new("UICorner", track).CornerRadius = UDim.new(0, 3)
 
-    local function setValue(val)
-        val = math.clamp(val, min, max)
-        local frac = (val - min) / (max - min)
-        sliderFill.Size = UDim2.new(frac, 0, 1, 0)
-        valLabel.Text = text .. ": " .. string.format("%.2f", val)
-        callback(val)
-    end
-    setValue(default)
+    local fill = Instance.new("Frame", track)
+    fill.Size = UDim2.new((default - min) / (max - min), 0, 1, 0)
+    fill.BackgroundColor3 = Colors.slider
+    fill.BorderSizePixel = 0
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 3)
 
     local slideDragging = false
-    local sliderBtn = Instance.new("TextButton")
-    sliderBtn.Size = UDim2.new(1, 0, 1, 0)
-    sliderBtn.BackgroundTransparency = 1
-    sliderBtn.Text = ""
-    sliderBtn.Parent = sliderBg
+    local sb = Instance.new("TextButton", track)
+    sb.Size = UDim2.new(1, 0, 1, 10)
+    sb.Position = UDim2.new(0, 0, 0, -5)
+    sb.BackgroundTransparency = 1
+    sb.Text = ""
 
-    connect(sliderBtn.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+    local function update(inputX)
+        local rel = math.clamp((inputX - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+        local raw = min + rel * (max - min)
+        if step then raw = math.round(raw / step) * step end
+        value = math.clamp(raw, min, max)
+        vl.Text = step and step >= 1 and tostring(math.round(value)) or string.format("%.2f", value)
+        fill.Size = UDim2.new((value - min) / (max - min), 0, 1, 0)
+        if callback then callback(value) end
+    end
+
+    sb.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
             slideDragging = true
+            update(input.Position.X)
         end
     end)
-    connect(UserInputService.InputEnded, function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+    sb.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
             slideDragging = false
         end
     end)
-    connect(UserInputService.InputChanged, function(input)
-        if slideDragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-            local absPos = sliderBg.AbsolutePosition.X
-            local absSize = sliderBg.AbsoluteSize.X
-            local mouseX = input.Position.X
-            local frac = math.clamp((mouseX - absPos) / absSize, 0, 1)
-            local val = min + (max - min) * frac
-            setValue(val)
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if slideDragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            update(input.Position.X)
         end
-    end)
-
-    return frame
+    end))
 end
 
-----------------------------------------------------------------
--- build GUI
-----------------------------------------------------------------
+local function addDropdown(text, options, default, callback)
+    local selected = default
+    local expanded = false
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrder()
+    row.ClipsDescendants = false
+    row.Parent = mainFrame
+
+    local l = Instance.new("TextLabel", row)
+    l.Size = UDim2.new(0.5, 0, 0, 32)
+    l.Position = UDim2.new(0, 16, 0, 0)
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextColor3 = Colors.text
+    l.TextSize = 13
+    l.Font = Enum.Font.Gotham
+    l.TextXAlignment = Enum.TextXAlignment.Left
+
+    local db = Instance.new("TextButton", row)
+    db.Size = UDim2.new(0, 110, 0, 24)
+    db.Position = UDim2.new(1, -126, 0, 4)
+    db.BackgroundColor3 = Colors.surface
+    db.BorderSizePixel = 0
+    db.Text = "  " .. default .. "  ▾"
+    db.TextColor3 = Colors.text
+    db.TextSize = 12
+    db.Font = Enum.Font.Gotham
+    Instance.new("UICorner", db).CornerRadius = UDim.new(0, 4)
+
+    local dl = Instance.new("Frame", row)
+    dl.Size = UDim2.new(0, 110, 0, #options * 24)
+    dl.Position = UDim2.new(1, -126, 0, 30)
+    dl.BackgroundColor3 = Colors.surface
+    dl.BorderSizePixel = 0
+    dl.Visible = false
+    dl.ZIndex = 10
+    Instance.new("UICorner", dl).CornerRadius = UDim.new(0, 4)
+    local dls = Instance.new("UIStroke", dl)
+    dls.Color = Color3.fromRGB(60, 60, 80)
+    dls.Thickness = 1
+
+    for i, opt in ipairs(options) do
+        local ob = Instance.new("TextButton", dl)
+        ob.Size = UDim2.new(1, 0, 0, 24)
+        ob.Position = UDim2.new(0, 0, 0, (i - 1) * 24)
+        ob.BackgroundTransparency = 1
+        ob.Text = opt
+        ob.TextColor3 = Colors.text
+        ob.TextSize = 12
+        ob.Font = Enum.Font.Gotham
+        ob.ZIndex = 11
+        ob.MouseButton1Click:Connect(function()
+            selected = opt
+            db.Text = "  " .. opt .. "  ▾"
+            dl.Visible = false
+            expanded = false
+            if callback then callback(opt) end
+        end)
+    end
+    db.MouseButton1Click:Connect(function()
+        expanded = not expanded
+        dl.Visible = expanded
+    end)
+end
+
+local function addSpacer(h)
+    local s = Instance.new("Frame")
+    s.Size = UDim2.new(1, 0, 0, h or 8)
+    s.BackgroundTransparency = 1
+    s.LayoutOrder = nextOrder()
+    s.Parent = mainFrame
+end
+
+---------------------------------------------------------------------------
+-- BUILD GUI
+---------------------------------------------------------------------------
+addSection("AIMBOT")
+
+addToggle("Enabled", Config.AimbotEnabled, function(v)
+    Config.AimbotEnabled = v
+    if fovCircle then fovCircle.Visible = Config.ShowFovCircle and v end
+end)
+
+addDropdown("Target Bone", {"Head", "UpperTorso", "HumanoidRootPart"}, Config.TargetBone, function(v)
+    Config.TargetBone = v
+end)
+
+addSlider("FOV", 10, 180, Config.MaxFovDeg, 5, function(v) Config.MaxFovDeg = v end)
+addSlider("Smoothing", 0.05, 1.0, Config.Smoothing, 0.05, function(v) Config.Smoothing = v end)
+
+addToggle("Prediction", Config.Prediction, function(v) Config.Prediction = v end)
+addSlider("Predict Scale", 0.5, 3.0, Config.PredictScale, 0.1, function(v) Config.PredictScale = v end)
+
+addToggle("Team Check", Config.TeamCheck, function(v) Config.TeamCheck = v end)
+addToggle("Wall Check", Config.VisCheck, function(v) Config.VisCheck = v end)
+addToggle("FOV Circle", Config.ShowFovCircle, function(v)
+    Config.ShowFovCircle = v
+    if fovCircle then fovCircle.Visible = v and Config.AimbotEnabled end
+end)
+
+addSpacer(4)
 addSection("ESP")
-addToggle("ESP Enabled", Config.EspEnabled, function(v) Config.EspEnabled = v end)
+
+addToggle("Enabled", Config.EspEnabled, function(v)
+    Config.EspEnabled = v
+    if not v then
+        for _, esp in pairs(espObjects) do
+            for _, obj in pairs(esp) do
+                if obj then obj.Visible = false end
+            end
+        end
+    end
+end)
+
 addToggle("Boxes", Config.EspBoxes, function(v) Config.EspBoxes = v end)
 addToggle("Names", Config.EspNames, function(v) Config.EspNames = v end)
 addToggle("Health Bars", Config.EspHealth, function(v) Config.EspHealth = v end)
 addToggle("Tracers", Config.EspTracers, function(v) Config.EspTracers = v end)
-addToggle("Distance", Config.EspDistance, function(v) Config.EspDistance = v end)
-addToggle("Skeleton", Config.EspSkeleton, function(v) Config.EspSkeleton = v end)
-addSlider("Max ESP Distance", 100, 2000, Config.MaxEspDist, function(v) Config.MaxEspDist = v end)
+addToggle("Team Check", Config.EspTeamCheck, function(v) Config.EspTeamCheck = v end)
+addSlider("Max Distance", 100, 5000, Config.EspMaxDist, 100, function(v) Config.EspMaxDist = v end)
 
-addSection("AIMLOCK")
-addToggle("Aimlock", Config.AimlockEnabled, function(v) Config.AimlockEnabled = v end)
+addSpacer(4)
 
--- keybind changer
-do
-    layoutOrder = layoutOrder + 1
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(1, 0, 0, 28)
-    frame.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
-    frame.BorderSizePixel = 0
-    frame.LayoutOrder = layoutOrder
-    frame.Parent = scrollFrame
-    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+local sf = Instance.new("Frame")
+sf.Size = UDim2.new(1, 0, 0, 24)
+sf.BackgroundTransparency = 1
+sf.LayoutOrder = nextOrder()
+sf.Parent = mainFrame
+local sl = Instance.new("TextLabel", sf)
+sl.Size = UDim2.new(1, -16, 1, 0)
+sl.Position = UDim2.new(0, 12, 0, 0)
+sl.BackgroundTransparency = 1
+sl.Text = "RMB hold · Q toggle lock · F1 GUI"
+sl.TextColor3 = Colors.textDim
+sl.TextSize = 10
+sl.Font = Enum.Font.Gotham
+sl.TextXAlignment = Enum.TextXAlignment.Left
+addSpacer(4)
 
-    local label = Instance.new("TextLabel")
-    label.Size = UDim2.new(1, -70, 1, 0)
-    label.Position = UDim2.new(0, 8, 0, 0)
-    label.BackgroundTransparency = 1
-    label.Text = "Aimlock Key: Q"
-    label.TextColor3 = Color3.fromRGB(200, 200, 200)
-    label.TextSize = 12
-    label.Font = Enum.Font.Gotham
-    label.TextXAlignment = Enum.TextXAlignment.Left
-    label.Parent = frame
-    getgenv().__DAHOOD_KEYBIND_LABEL = label
+---------------------------------------------------------------------------
+-- INPUT
+---------------------------------------------------------------------------
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.UserInputType == Config.ActivationKey then
+        holding = true
+    end
+    if input.KeyCode == Config.LockKey then
+        -- Q toggle: press to lock onto nearest, press again to unlock
+        if locked then
+            locked = false
+            currentTgt = nil
+        else
+            local player, bone = getBestTarget()
+            if player then
+                locked = true
+                currentTgt = player
+            end
+        end
+    end
+    if input.KeyCode == Config.ToggleKey then
+        guiOpen = not guiOpen
+        mainFrame.Visible = guiOpen
+    end
+end))
 
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, 54, 0, 20)
-    btn.Position = UDim2.new(1, -62, 0.5, -10)
-    btn.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
-    btn.BorderSizePixel = 0
-    btn.Text = "Q"
-    btn.TextColor3 = Color3.new(1, 1, 1)
-    btn.TextSize = 11
-    btn.Font = Enum.Font.GothamBold
-    btn.Parent = frame
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
-    getgenv().__DAHOOD_KEYBIND_BTN = btn
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Config.ActivationKey then
+        holding = false
+        -- don't clear currentTgt if Q-locked
+        if not locked then currentTgt = nil end
+    end
+end))
 
-    connect(btn.MouseButton1Click, function()
-        waitingForKeybind = true
-        btn.Text = "..."
-        label.Text = "Press any key..."
-    end)
+table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
+    holding = false
+    locked = false
+    currentTgt = nil
+end))
+
+---------------------------------------------------------------------------
+-- MAIN LOOP
+---------------------------------------------------------------------------
+local BINDNAME = "AimbotRenderStep_" .. tostring(math.random(100000, 999999))
+
+RunService:BindToRenderStep(BINDNAME, Enum.RenderPriority.Camera.Value + 1, function()
+    -- FOV circle
+    if fovCircle then
+        local c = screenCenter()
+        fovCircle.Position = c
+        fovCircle.Radius   = fovRadiusPx()
+        fovCircle.Visible  = Config.ShowFovCircle and Config.AimbotEnabled
+    end
+
+    -- ESP
+    updateEsp()
+
+    -- Aimbot (mousemoverel approach — works WITH game camera, not against it)
+    if not Config.AimbotEnabled or (not holding and not locked) then return end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+
+    local targetBone = nil
+
+    if currentTgt then
+        local valid, bone = isValidAimbotTarget(currentTgt)
+        if valid and bone then
+            targetBone = bone
+        else
+            currentTgt = nil
+            if locked then locked = false end  -- target died/left, auto-unlock
+        end
+    end
+
+    if not currentTgt then
+        local player, bone = getBestTarget()
+        if player and bone then
+            currentTgt = player
+            targetBone = bone
+        end
+    end
+
+    if not targetBone then return end
+
+    -- Predict where the target will be next frame (leads falling/moving targets)
+    local aimPos = predictPosition(currentTgt, targetBone.Position)
+
+    -- Project predicted position to screen, compute pixel offset from crosshair
+    local screenPos, onScreen = cam:WorldToViewportPoint(aimPos)
+    if not onScreen then return end
+
+    local center = screenCenter()
+    local dx = screenPos.X - center.X
+    local dy = screenPos.Y - center.Y
+
+    -- Apply smoothing: lower = slower tracking, 1 = snap
+    local alpha = math.clamp(Config.Smoothing, 0.01, 1.0)
+    dx = dx * alpha
+    dy = dy * alpha
+
+    -- Only move if offset is meaningful (> 1 pixel)
+    if math.abs(dx) > 1 or math.abs(dy) > 1 then
+        mousemoverel(math.floor(dx), math.floor(dy))
+    end
+end)
+
+---------------------------------------------------------------------------
+-- CLEANUP
+---------------------------------------------------------------------------
+local function cleanup()
+    pcall(function() RunService:UnbindFromRenderStep(BINDNAME) end)
+
+    for _, conn in connections do
+        pcall(function() conn:Disconnect() end)
+    end
+    connections = {}
+
+    clearAllEsp()
+    velTrack = {}
+
+    if fovCircle then
+        pcall(function() fovCircle:Remove() end)
+        fovCircle = nil
+    end
+
+    if gui then
+        pcall(function() gui:Destroy() end)
+    end
+
+    Config.AimbotEnabled = false
+    holding = false
+    locked = false
+    currentTgt = nil
 end
-addToggle("Show FOV Circle", Config.ShowFOV, function(v) Config.ShowFOV = v end)
-addToggle("Wall Check", Config.WallCheck, function(v) Config.WallCheck = v end)
-addToggle("Prediction", Config.Prediction, function(v) Config.Prediction = v end)
-addSlider("FOV Radius", 50, 600, Config.AimlockFOV, function(v) Config.AimlockFOV = v end)
 
-addSection("SILENT AIM")
-addToggle("Silent Aim", Config.SilentAimEnabled, function(v) Config.SilentAimEnabled = v end)
-addSlider("Silent FOV", 50, 800, Config.SilentAimFOV, function(v) Config.SilentAimFOV = v end)
-
-addSection("INFO")
-local infoLabel = Instance.new("TextLabel")
-infoLabel.Size = UDim2.new(1, 0, 0, 60)
-infoLabel.BackgroundTransparency = 1
-infoLabel.Text = "Red = Alive  |  Gray = KO'd\nAimlock: Q to lock (rebindable)\nSilent Aim: hooks weapon fire\n(needs hookmetamethod support)"
-infoLabel.TextColor3 = Color3.fromRGB(140, 140, 140)
-infoLabel.TextSize = 10
-infoLabel.Font = Enum.Font.Gotham
-infoLabel.TextWrapped = true
-infoLabel.LayoutOrder = 999
-infoLabel.Parent = scrollFrame
-
--- check if silent aim hooked successfully
-if getgenv().__DAHOOD_ORIG_NAMECALL then
-    print("[Da Hood] Loaded~ ESP + Aimlock + Silent Aim all active! F1 to toggle GUI :3")
-else
-    print("[Da Hood] Loaded~ ESP + Aimlock active! Silent Aim unavailable (no hookmetamethod). F1 to toggle GUI :3")
+if getgenv then
+    getgenv().aimbot_cleanup = cleanup
 end
