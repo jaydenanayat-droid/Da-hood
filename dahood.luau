@@ -804,7 +804,7 @@ local sl = Instance.new("TextLabel", sf)
 sl.Size = UDim2.new(1, -16, 1, 0)
 sl.Position = UDim2.new(0, 12, 0, 0)
 sl.BackgroundTransparency = 1
-sl.Text = "RMB hold · Q toggle lock · F1 GUI"
+sl.Text = "Q toggle lock · F1 toggle GUI"
 sl.TextColor3 = Colors.textDim
 sl.TextSize = 10
 sl.Font = Enum.Font.Gotham
@@ -816,9 +816,6 @@ addSpacer(4)
 ---------------------------------------------------------------------------
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
-    if input.UserInputType == Config.ActivationKey then
-        holding = true
-    end
     if input.KeyCode == Config.LockKey then
         -- Q toggle: press to lock onto nearest, press again to unlock
         if locked then
@@ -835,14 +832,6 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp
     if input.KeyCode == Config.ToggleKey then
         guiOpen = not guiOpen
         mainFrame.Visible = guiOpen
-    end
-end))
-
-table.insert(connections, UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Config.ActivationKey then
-        holding = false
-        -- don't clear currentTgt if Q-locked
-        if not locked then currentTgt = nil end
     end
 end))
 
@@ -870,7 +859,7 @@ RunService:BindToRenderStep(BINDNAME, Enum.RenderPriority.Camera.Value + 1, func
     updateEsp()
 
     -- Aimbot (mousemoverel approach — works WITH game camera, not against it)
-    if not Config.AimbotEnabled or (not holding and not locked) then return end
+    if not Config.AimbotEnabled or not locked then return end
 
     local cam = Workspace.CurrentCamera
     if not cam then return end
